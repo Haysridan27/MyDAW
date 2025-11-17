@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Web DAW Professional</title>
+<style>
+    body { margin:0; background:#121212; color:#fff; font-family:sans-serif; }
+    #controls { position:fixed; top:10px; left:10px; }
+    #pedalboard { position:fixed; bottom:10px; left:10px; display:flex; gap:10px; }
+    .pedal { width:100px; height:60px; background:#2c2c2c; text-align:center; border-radius:6px; cursor:grab; user-select:none; }
+    #mixer { position:fixed; right:10px; top:60px; width:180px; background:#1e1e1e; padding:10px; border-radius:6px; max-height:80vh; overflow-y:auto; }
+</style>
+</head>
+<body>
+
+<div id="controls">
+    <button id="btnPlay">Play</button>
+    <button id="btnStop">Stop</button>
+    <button id="loopRecord">Loop Record</button>
+    <button id="loopPlay">Loop Play</button>
+    <button id="loopStop">Loop Stop</button>
+</div>
+
+<div id="pedalboard"></div>
+<div id="mixer"></div>
+
+<script>
+
+const engine = { ctx:new (window.AudioContext || window.webkitAudioContext)(), tracks:[] };
+
+class Track {
+    constructor(name){
+        this.name = name;
+        this.gain = engine.ctx.createGain();
+        this.output = this.gain;
+        engine.tracks.push(this);
+    }
+}
+engine.tracks.push(new Track("Guitar"));
+engine.tracks.push(new Track("Synth"));
+
+
+class Pedalboard {
+    constructor(ctx){
+        this.ctx = ctx; this.chain=[]; this.ui=[]; this.container=document.getElementById("pedalboard");
+    }
+    addPedal(name,node){
+        const pedal=document.createElement("div"); pedal.className="pedal"; pedal.innerHTML=`<h4>${name}</h4>`;
+        this.container.appendChild(pedal); this.chain.push(node); this.ui.push(pedal); this.enableDrag(pedal); this.reconnect();
+    }
+    enableDrag(el){
+        let drag=null,startX,origX;
+        el.onmousedown=e=>{
+            drag=el; startX=e.clientX; origX=el.offsetLeft;
+            document.onmousemove=ev=>{ if(!drag) return; const dx=ev.clientX-startX; drag.style.position="relative"; drag.style.left=dx+"px"; };
+            document.onmouseup=ev=>{
+                if(!drag) return;
+                drag.style.left="0px"; const all=[...this.ui]; const idx=all.indexOf(drag);
+                let closest=idx,dist=Infinity; all.forEach((p,i)=>{const d=Math.abs(p.offsetLeft-drag.offsetLeft); if(d<dist){dist=d;closest=i;}});
+                this.ui.splice(idx,1); this.ui.splice(closest,0,drag); this.chain.splice(idx,1); this.chain.splice(closest,0,this.chain[idx]);
+                drag=null; this.reconnect();
+            };
+        };
+    }
+    reconnect(){ for(let i=0;i<this.chain.length-1;i++){ try{this.chain[i].disconnect();}catch{} this.chain[i].connect(this.chain[i+1]); } try{this.chain[this.chain.length-1].connect(engine.ctx.destination);}catch{} }
+}
+const pedalboard = new Pedalboard(engine.ctx);
+
+
+function createMetalAmp(ctx){
+    const pre=ctx.createGain(),sat1=ctx.createWaveShaper(),sat2=ctx.createWaveShaper(),tight=ctx.createBiquadFilter(),presence=ctx.createBiquadFilter(),depth=ctx.createBiquadFilter();
+    tight.type="highpass"; tight.frequency.value=120;
+    presence.type="peaking"; presence.frequency.value=4000; presence.gain.value=3;
+    depth.type="peaking"; depth.frequency.value=110; depth.gain.value=4;
+    function makeCurve(amount){const n=44100,c=new Float32Array(n); for(let i=0;i<n;i++){const x=(i/n)*2-1;c[i]=Math.tanh(x*amount);} return c;}
+    sat1.curve=makeCurve(40); sat2.curve=makeCurve(70);
+    pre.connect(tight); tight.connect(sat1); sat1.connect(sat2); sat2.connect(presence); presence.connect(depth);
+    return {input:pre,output:depth};
+}
+
+
+function createDistortion(ctx,amount=0.7){
+    const node=ctx.createWaveShaper(),n=44100,curve=new Float32Array(n); for(let i=0;i<n;i++){const x=(i*2/n)-1; curve[i]=Math.sign(x)*(1-Math.exp(-Math.abs(x)*amount*10));} node.curve=curve; return node;
+}
+
+
+function createChorus(ctx,rate=1.5,depth=0.003){
+    const input=ctx.createGain(),delay=ctx.createDelay(),lfo=ctx.createOscillator(),lfoGain=ctx.createGain();
+    delay.delayTime.value=0.005; lfo.type="sine"; lfo.frequency.value=rate; lfoGain.gain.value=depth;
+    lfo.connect(lfoGain); lfoGain.connect(delay.delayTime); lfo.start(); input.connect(delay); delay.connect(input);
+    return {input:input,output:input};
+}
+
+
+async function createReverb(ctx,url){
+    const input=ctx.createGain(),convolver=ctx.createConvolver(); const resp=await fetch(url); const buf=await resp.arrayBuffer();
+    const audioBuf=await ctx.decodeAudioData(buf); convolver.buffer=audioBuf; input.connect(convolver); convolver.connect(input);
+    return {input,output:input};
+}
+
+
+async function setupPedalboard(){
+    const amp=createMetalAmp(engine.ctx); pedalboard.addPedal("Metal AMP",amp.input);
+    const dist=createDistortion(engine.ctx,0.8); pedalboard.addPedal("Distortion",dist);
+    const cho=createChorus(engine.ctx); pedalboard.addPedal("Chorus",cho.input);
+    const rev=await createReverb(engine.ctx,"https://cdn.jsdelivr.net/gh/jonobr1/Neuronal-Synthesis/examples/audio/ir/ir2.wav");
+    pedalboard.addPedal("Reverb",rev.input);
+}
+setupPedalboard();
+
+
+class Synth{
+    constructor(ctx,type="sawtooth"){this.ctx=ctx;this.osc=ctx.createOscillator();this.osc.type=type;this.gain=ctx.createGain();this.gain.gain.value=0;this.osc.connect(this.gain);this.gain.connect(engine.ctx.destination);this.osc.start();}
+    noteOn(freq,vel=0.8){this.osc.frequency.setValueAtTime(freq,this.ctx.currentTime); this.gain.gain.cancelScheduledValues(this.ctx.currentTime); this.gain.gain.setTargetAtTime(vel,this.ctx.currentTime,0.01);}
+    noteOff(){this.gain.gain.setTargetAtTime(0,this.ctx.currentTime,0.01);}
+}
+const synth = new Synth(engine.ctx);
+
+
+const pianoRollContainer=document.createElement("div"); pianoRollContainer.style.position="fixed"; pianoRollContainer.style.bottom="200px"; pianoRollContainer.style.left="20px"; pianoRollContainer.style.width="calc(100% - 40px)";
+pianoRollContainer.style.height="180px"; pianoRollContainer.style.backgroundColor="#1e1e1e"; pianoRollContainer.style.border="2px solid #333"; pianoRollContainer.style.display="grid"; pianoRollContainer.style.gridTemplateRows="repeat(12,1fr)";
+pianoRollContainer.style.gridTemplateColumns="repeat(32,1fr)"; document.body.appendChild(pianoRollContainer);
+for(let row=0;row<12;row++){for(let col=0;col<32;col++){const cell=document.createElement("div");cell.style.border="1px solid #2c2c2c";cell.style.backgroundColor="#1e1e1e";cell.dataset.note=60+(11-row);cell.dataset.col=col;
+cell.addEventListener("mousedown",()=>{cell.style.backgroundColor="#ff9800";const note=parseInt(cell.dataset.note);synth.noteOn(440*Math.pow(2,(note-69)/12));});
+cell.addEventListener("mouseup",()=>{cell.style.backgroundColor="#1e1e1e";synth.noteOff();}); pianoRollContainer.appendChild(cell);}}
+
+ 
+function createMixerTrack(name){const mixer=document.getElementById("mixer"); const trackDiv=document.createElement("div");
+trackDiv.style.background="#2a2a2a"; trackDiv.style.marginBottom="10px"; trackDiv.style.padding="6px"; trackDiv.style.borderRadius="6px";
+trackDiv.innerHTML=`<h5>${name}</h5><label>Volume<input type="range" min="0" max="1" step="0.01" value="0.8"></label>`; mixer.appendChild(trackDiv);
+const slider=trackDiv.querySelector("input"); slider.addEventListener("input",(e)=>{const track=engine.tracks.find(t=>t.name===name); if(track) track.gain.gain.value=parseFloat(e.target.value);});}
+engine.tracks.forEach(t=>createMixerTrack(t.name));
+
+
+function createKnob(label,min,max,value,onChange){const knobContainer=document.createElement("div");knobContainer.style.display="flex";knobContainer.style.flexDirection="column";knobContainer.style.alignItems="center";knobContainer.style.marginRight="10px";
+const input=document.createElement("input");input.type="range";input.min=min;input.max=max;input.step=0.01;input.value=value;input.style.transform="rotate(-90deg)";input.style.width="60px";
+input.addEventListener("input",(e)=>onChange(parseFloat(e.target.value)));const lbl=document.createElement("span");lbl.textContent=label;lbl.style.fontSize="12px";lbl.style.marginTop="5px";knobContainer.appendChild(input);knobContainer.appendChild(lbl);return knobContainer;}
+const pedalKnobsContainer=document.createElement("div");pedalKnobsContainer.style.position="fixed";pedalKnobsContainer.style.top="60px";pedalKnobsContainer.style.left="20px";pedalKnobsContainer.style.display="flex";pedalKnobsContainer.style.background="#1c1c1c";pedalKnobsContainer.style.padding="10px";pedalKnobsContainer.style.borderRadius="6px";document.body.appendChild(pedalKnobsContainer);
+const distKnob=createKnob("Dist Amount",0,1,0.8,val=>{const distPedal=pedalboard.chain.find(n=>n.curve); if(distPedal){const n=44100,curve=new Float32Array(n);for(let i=0;i<n;i++){const x=(i*2/n)-1;curve[i]=Math.sign(x)*(1-Math.exp(-Math.abs(x)*val*10));} distPedal.curve=curve;}});
+pedalKnobsContainer.appendChild(distKnob);
+
+
+class Looper{constructor(ctx){this.ctx=ctx;this.isRecording=false;this.buffer=[];}
+record(){console.log("Recording loop..."); this.isRecording=true; this.buffer=[];}
+stop(){console.log("Stop loop."); this.isRecording=false;}
+play(){console.log("Play loop.");} }
+const looper=new Looper(engine.ctx);
+
+
+class DAWPlayer{constructor(ctx){this.ctx=ctx;this.isPlaying=false;this.startTime=0;this.tracks=engine.tracks;this.scheduleAheadTime=0.1;this.timerID=null;}
+play(){if(this.isPlaying) return; this.isPlaying=true; this.startTime=this.ctx.currentTime; this.scheduler(); console.log("DAW playing...");}
+stop(){this.isPlaying=false; clearTimeout(this.timerID); console.log("DAW stopped.");}
+scheduler(){if(!this.isPlaying) return; this.timerID=setTimeout(()=>this.scheduler(), this.scheduleAheadTime*1000);}}
+const dawPlayer=new DAWPlayer(engine.ctx);
+document.getElementById("btnPlay").onclick=()=>dawPlayer.play();
+document.getElementById("btnStop").onclick=()=>dawPlayer.stop();
+document.getElementById("loopRecord").onclick=()=>looper.record();
+document.getElementById("loopPlay").onclick=()=>looper.play();
+document.getElementById("loopStop").onclick=()=>looper.stop();
+
+
+function createSendReturn(track){
+    const send=engine.ctx.createGain(),returnNode=engine.ctx.createGain();
+    if(pedalboard.chain.length>0){send.connect(pedalboard.chain[0]); pedalboard.chain[pedalboard.chain.length-1].connect(returnNode);}else{send.connect(returnNode);}
+    track.output.connect(send); returnNode.connect(engine.ctx.destination);
+}
+engine.tracks.forEach(t=>createSendReturn(t));
+
+
+function schedulePianoRollPlayback(){const cells=pianoRollContainer.querySelectorAll("div");cells.forEach(cell=>{if(cell.style.backgroundColor!=="#ff9800") return; const note=parseInt(cell.dataset.note); const freq=440*Math.pow(2,(note-69)/12); synth.noteOn(freq,0.8); setTimeout(()=>synth.noteOff(),200);});}
+setInterval(schedulePianoRollPlayback,2000);
+
+</script>
+
+</body>
+</html>
